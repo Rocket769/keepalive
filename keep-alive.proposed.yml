@@ -1,30 +1,18 @@
 name: keep-alive
 
-# PROPOSED replacement for .github/workflows/.keep-alive.yml.
-# It could not be pushed into .github/workflows/ because the available GitHub token has only the
-# `repo` scope, and GitHub refuses workflow-file changes without `workflow` scope. Move this file
-# to .github/workflows/.keep-alive.yml (or give a token with workflow scope) to activate it.
-#
-# Why it is shaped this way: Render spins a Free web service down after 15 minutes without inbound
-# traffic, and the next visitor pays a cold start that times out in the browser. GitHub throttles
-# scheduled workflows hard, so a */5 cron does NOT fire every 5 minutes. Instead each job that does
-# start stays alive for ~50 minutes and pings every 5 minutes itself, and several staggered cron
-# entries make sure a new job starts well before the previous one's loop ends.
+# Keeps the Render Free web service awake so visitors never hit a cold start.
+# Render spins a Free service down after 15 minutes without inbound traffic. GitHub throttles
+# scheduled workflows hard, so a */5 cron does not fire every 5 minutes: each job that does start
+# stays alive ~45 minutes and pings every 5 minutes itself, and the staggered crons below keep a
+# new job starting well before the previous loop ends.
+# Awake window: 07:00-01:00 Cairo, 18 hours a day, about 558 instance hours a month against the
+# 750-hour free allowance. Outside it the job exits at once and the service is allowed to sleep.
 on:
   schedule:
-    # Staggered offsets, all day, every day. Each entry alone would be throttled; together they
-    # keep a run starting roughly every 10 minutes so a 50-minute loop is always covered.
     - cron: "2,12,22,32,42,52 * * * *"
     - cron: "7,17,27,37,47,57 * * * *"
   workflow_dispatch:
-    inputs:
-      pings:
-        description: "How many pings this run makes (each 5 minutes apart)"
-        required: false
-        default: "10"
 
-# One loop at a time: a new run replaces the old one, and continuity is kept because runs start
-# every ~10 minutes while a loop lasts ~50.
 concurrency:
   group: keep-alive
   cancel-in-progress: true
@@ -40,25 +28,31 @@ jobs:
       - name: Ping /healthz/ every 5 minutes
         env:
           URL: https://fashion-crm.onrender.com/healthz/
-          PINGS: ${{ github.event.inputs.pings || '10' }}
+          PINGS: "10"
           INTERVAL: "300"
         run: |
           set -u
-          echo "keep-alive start $(date -u +%Y-%m-%dT%H:%M:%SZ) — $PINGS pings, $INTERVAL s apart, target $URL"
+          awake() {  # 07:00-01:00 Cairo
+            h=$(TZ=Africa/Cairo date +%-H)
+            [ "$h" -ge 7 ] || [ "$h" -eq 0 ]
+          }
+          if ! awake; then
+            echo "outside the awake window, Cairo time $(TZ=Africa/Cairo date +%-H:%M) — exiting"
+            exit 0
+          fi
+          echo "keep-alive start $(date -u +%Y-%m-%dT%H:%M:%SZ) — $PINGS pings, $INTERVAL s apart"
           i=1
           while [ "$i" -le "$PINGS" ]; do
+            awake || { echo "window closed at $(date -u +%Y-%m-%dT%H:%M:%SZ), stopping"; break; }
             ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
             start=$(date +%s)
             code=$(curl -sS -o /dev/null -m 25 -w '%{http_code}' "$URL" || echo "000")
-            took=$(( $(date +%s) - start ))
-            echo "$ts ping $i/$PINGS -> HTTP $code in ${took}s"
+            echo "$ts ping $i/$PINGS -> HTTP $code in $(( $(date +%s) - start ))s"
             if [ "$code" != "200" ]; then
-              echo "::error::keep-alive ping $i/$PINGS failed: HTTP $code after ${took}s at $ts"
+              echo "::error::keep-alive ping $i failed: HTTP $code at $ts"
               exit 1
             fi
-            if [ "$i" -lt "$PINGS" ]; then
-              sleep "$INTERVAL"
-            fi
+            [ "$i" -lt "$PINGS" ] && sleep "$INTERVAL"
             i=$((i + 1))
           done
           echo "keep-alive loop finished $(date -u +%Y-%m-%dT%H:%M:%SZ)"
